@@ -4,7 +4,7 @@ import uproot
 import hist
 from coffea import processor
 from coffea.analysis_tools import Weights
-import correctionlib
+# import correctionlib
 import vector
 
 from coffea.lookup_tools import extractor
@@ -37,6 +37,17 @@ from BTVNanoCommissioning.utils.selection import (
     MET_filters,
     btag_wp_dict,
 )
+
+# Prescale weights for MC
+TRIGGER_LUMI_FB = {
+    "BTagMu_AK4DiJet20_Mu5":   0.034148493,
+    "BTagMu_AK4DiJet40_Mu5":   0.213428080,
+    "BTagMu_AK4DiJet70_Mu5":   1.050722856,
+    "BTagMu_AK4DiJet110_Mu5":  4.202891422,
+    "BTagMu_AK4DiJet170_Mu5": 18.212529496,
+    "BTagMu_AK4Jet300_Mu5":  109.275176976,
+}
+TRIGGER_LUMI_TOT_FB = 109.948177486
 
 # Histogram axes definition
 CHANNELS = ["incl"]
@@ -166,19 +177,6 @@ def fill_histograms(
                         pass_wp_idx_flat = ak.to_numpy(ak.flatten(wp_b, axis=1))
 
                         nfill = len(ptbins_flat)
-
-                        print(type(ptbins))
-                        print(ptbins[:5])
-                        print(ak.type(ptbins))
-
-                        print(
-                            "lengths",
-                            len(weight_flat),
-                            len(attr_value_flat),
-                            len(flav_flat),
-                            len(ptbins_flat),
-                            len(pass_wp_idx_flat),
-                        )
 
                         histograms[f"{obj}_{tagger}_{attr}"].fill(
                             syst=[syst] * nfill,
@@ -720,12 +718,12 @@ class NanoProcessor(processor.ProcessorABC):
         ## Muon cuts
         # muon twiki: https://twiki.cern.ch/twiki/bin/view/CMS/SWGuideMuonIdRun2
 
-        # muon_sel = (events.Muon.pt > 5) & (mu_idiso(events, self._campaign))
-        muon_sel = (
-                    (events.Muon.pt > 5)
-                    & (abs(events.Muon.eta) < 2.4)
-                    & (events.Muon.tightId > 0.5)
-                    )
+        muon_sel = (events.Muon.pt > 5) & (mu_idiso(events, self._campaign))
+        # muon_sel = (
+        #             (events.Muon.pt > 5)
+        #             & (abs(events.Muon.eta) < 2.4)
+        #             & (events.Muon.tightId > 0.5)
+                    # )
         event_mu = events.Muon[muon_sel]
         req_muon = ak.num(event_mu.pt) >= 1
 
@@ -737,12 +735,36 @@ class NanoProcessor(processor.ProcessorABC):
         jet_sel = (events.Jet.pt > 20) & (abs(events.Jet.eta)<2.4) & (jet_id(events, self._campaign))
         event_jet = events.Jet[jet_sel]
         
-        
-        ## Other cuts
-        muon_jet_pairs = ak.cartesian({'mu': event_mu, 'jet': event_jet}, axis=1, nested=True)
-        dR = muon_jet_pairs['jet'].delta_r(muon_jet_pairs['mu'])
-        matching_pairs=muon_jet_pairs[dR<0.4]
-        matching_jets = ak.flatten(matching_pairs['jet'], axis=2)
+        # Pair selected jets with selected muons
+        pairs = ak.cartesian(
+            {"jet": event_jet, "mu": event_mu},
+            axis=1,
+            nested=True,
+        )
+
+        # Shape: (events, nJets, nMuons)
+        dR = pairs["jet"].delta_r(pairs["mu"])
+
+        # Number of matched muons for each jet
+        n_matched_muons = ak.sum(dR < 0.4, axis=-1)
+
+        # Jets matched to more than one muon
+        jets_multi_muon = n_matched_muons > 1
+
+        # Events containing at least one such jet
+        events_multi_muon = ak.any(jets_multi_muon, axis=1)
+
+        # A jet is matched if at least one selected muon is within dR < 0.4
+        matched_mask = ak.any(dR < 0.4, axis=-1)
+
+        # Select each physical jet only once
+        matching_jets = event_jet[matched_mask]
+
+        # Sort matched jets by descending pT
+        matching_jets = matching_jets[
+            ak.argsort(matching_jets.pt, axis=1, ascending=False)
+        ]
+
         req_jet = ak.num(matching_jets) >= 1
 
         pt_matrix = {'20': {'ptmin': 20,   'ptmax': 50,      'trigger': 'BTagMu_AK4DiJet20_Mu5',  'req': 2, 'req_matching': 1},
@@ -775,6 +797,9 @@ class NanoProcessor(processor.ProcessorABC):
         event_level = (
             req_trig & req_lumi & met_filter & req_jet & req_muon & req_leadlep_pt & trigger_pt_mask_selection
         )
+
+        n_multi_selected = ak.sum(events_multi_muon[event_level])
+        n_selected = ak.sum(event_level)
 
         ##<==== finish selection
         event_level = ak.fill_none(event_level, False)
@@ -876,7 +901,31 @@ class NanoProcessor(processor.ProcessorABC):
         weights = weight_manager(pruned_ev, self.SF_map, self.isSyst)
 
         # ------------------------------------------------------------------
-        # Systematic uncertainties (MC only)
+        # PreScale weight
+        # ------------------------------------------------------------------
+
+        if (not isRealData) and hasattr(pruned_ev, "SelJet"):
+
+            # Reweight MC events to account for the fact that data are prescaled:
+            # instead of correcting data, we scale down MC in each trigger's pT bin
+            # to the *effective* luminosity actually collected by that trigger
+            # (L_eff = L_tot / average_prescale).
+
+            jet_pt = pruned_ev.SelJet.pt
+
+            trig_lumi_weight = ak.zeros_like(jet_pt, dtype=float)
+            for bin_key, cfg in pt_matrix.items():
+                trig = cfg["trigger"]
+                in_bin = (jet_pt >= cfg["ptmin"]) & (jet_pt < cfg["ptmax"])
+                w = TRIGGER_LUMI_FB[trig] / TRIGGER_LUMI_TOT_FB
+                trig_lumi_weight = ak.where(in_bin, w, trig_lumi_weight)
+
+            weights.add("trigger_lumi_weight", ak.values_astype(trig_lumi_weight, float))
+
+
+
+        # ------------------------------------------------------------------
+        # Systematic uncertainties (MC only) 
         #   - gluonSplitting
         #   - bfragmentation
         #   - Bdecay
@@ -955,52 +1004,52 @@ class NanoProcessor(processor.ProcessorABC):
             v0_nom, v0_up, v0_down = get_v0_weight(pruned_ev.GenPart, pruned_ev.SelJet)
             weights.add("v0", v0_nom, v0_up, v0_down)
 
-        if isRealData:
-            if self._year == "2022":
-                run_num = "355374_362760"
-            elif self._year == "2023":
-                run_num = "366727_370790"
-            elif self._year == "2024":
-                run_num = "378985_386951"
-            else:
-                raise ValueError(f"Unsupported year {self._year} for prescales")
+        # if isRealData:
+        #     if self._year == "2022":
+        #         run_num = "355374_362760"
+        #     elif self._year == "2023":
+        #         run_num = "366727_370790"
+        #     elif self._year == "2024":
+        #         run_num = "378985_386951"
+        #     else:
+        #         raise ValueError(f"Unsupported year {self._year} for prescales")
 
-            # Decide one trigger per event based on SelJet.pt bin
-            jet_pt = pruned_ev.SelJet.pt
+        #     # Decide one trigger per event based on SelJet.pt bin
+        #     jet_pt = pruned_ev.SelJet.pt
 
-            # build exclusive masks per trigger bin
-            psweight = ak.zeros_like(jet_pt, dtype=np.float32)
+        #     # build exclusive masks per trigger bin
+        #     psweight = ak.zeros_like(jet_pt, dtype=np.float32)
 
-            for _, cfg in pt_matrix.items():
-                trig = cfg["trigger"]
-                psfile = f"src/BTVNanoCommissioning/data/Prescales/ps_weight_{trig}_run{run_num}.json"
-                if not os.path.isfile(psfile):
-                    raise NotImplementedError(
-                        f"Prescale weights not available for {trig} in {self._year}. "
-                        "Please run `scripts/dump_prescale.py`."
-                    )
+        #     for _, cfg in pt_matrix.items():
+        #         trig = cfg["trigger"]
+        #         psfile = f"src/BTVNanoCommissioning/data/Prescales/ps_weight_{trig}_run{run_num}.json"
+        #         if not os.path.isfile(psfile):
+        #             raise NotImplementedError(
+        #                 f"Prescale weights not available for {trig} in {self._year}. "
+        #                 "Please run `scripts/dump_prescale.py`."
+        #             )
 
-                in_pt_bin = (jet_pt >= cfg["ptmin"]) & (jet_pt < cfg["ptmax"])
+        #         in_pt_bin = (jet_pt >= cfg["ptmin"]) & (jet_pt < cfg["ptmax"])
 
-                # require the trigger to have fired in the event (on pruned_ev!)
-                fired = HLT_helper(pruned_ev, [trig])
+        #         # require the trigger to have fired in the event (on pruned_ev!)
+        #         fired = HLT_helper(pruned_ev, [trig])
 
-                use = in_pt_bin & fired
+        #         use = in_pt_bin & fired
 
-                pseval = correctionlib.CorrectionSet.from_file(psfile)
-                thisps = pseval["prescaleWeight"].evaluate(
-                    np.asarray(pruned_ev.run),
-                    f"HLT_{trig}",
-                    np.asarray(ak.values_astype(pruned_ev.luminosityBlock, np.float32)),
-                )
+        #         pseval = correctionlib.CorrectionSet.from_file(psfile)
+        #         thisps = pseval["prescaleWeight"].evaluate(
+        #             np.asarray(pruned_ev.run),
+        #             f"HLT_{trig}",
+        #             np.asarray(ak.values_astype(pruned_ev.luminosityBlock, np.float32)),
+        #         )
 
-                # add contribution only where this trigger is the chosen one
-                psweight = ak.where(use, thisps, psweight)
+        #         # add contribution only where this trigger is the chosen one
+        #         psweight = ak.where(use, thisps, psweight)
 
-            weights.add("psweight", ak.values_astype(psweight, float))
-        if isRealData:
-            frac0 = ak.mean(psweight == 0)
-            print("psweight: min/max =", ak.min(psweight), ak.max(psweight), " frac==0 =", frac0)
+        #     weights.add("psweight", ak.values_astype(psweight, float))
+        # if isRealData:
+        #     frac0 = ak.mean(psweight == 0)
+        #     print("psweight: min/max =", ak.min(psweight), ak.max(psweight), " frac==0 =", frac0)
         # Configure systematics shifts
         if shift_name is None:
             systematics = ["nominal"] + list(
